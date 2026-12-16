@@ -4,5 +4,22 @@
   "item.justdirethings.coal_t1": "Primal Coal",
   "item.justdirethings.coal_t2": "Blaze Ember",
   "item.justdirethings.coal_t3": "Voidflame Coal",
-  "item.justdirethings.coal_t4": "Eclipse Ember"
+  "item.justdirethings.coal_t4": "Eclipse Ember",
+  "block.justdirethings.coalblock_t1": "Primal Coal Block",
+  "block.justdirethings.coalblock_t2": "Blaze Ember Block",
+  "block.justdirethings.coalblock_t3": "Voidflame Coal Block",
+  "block.justdirethings.coalblock_t4": "Eclipse Ember Block",
+  "block.justdirethings.charcoal": "Charcoal Block",
+  "item.justdirethings.ferricore_ingot": "Ferricore Ingot",
+  "item.justdirethings.raw_ferricore": "Raw Ferricore",
+  "item.justdirethings.ferricore_pickaxe": "Ferricore Pickaxe",
+  "item.justdirethings.ferricore_axe": "Ferricore Axe",
+  "item.justdirethings.ferricore_shovel": "Ferricore Shovel",
+  "item.justdirethings.ferricore_hoe": "Ferricore Hoe",
+  "item.justdirethings.ferricore_sword": "Ferricore Sword",
+  "item.justdirethings.bow_ferricore": "Ferricore Bow",
+  "item.justdirethings.ferricore_helmet": "Ferricore Helmet",
+  "item.justdirethings.ferricore_chestplate": "Ferricore Chestplate",
+  "item.justdirethings.ferricore_leggings": "Ferricore Leggings",
+  "item.justdirethings.ferricore_boots": "Ferricore Boots"
 }

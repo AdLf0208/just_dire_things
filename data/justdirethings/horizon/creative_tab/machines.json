@@ -6,6 +6,23 @@
     "justdirethings:coal_t1",
     "justdirethings:coal_t2",
     "justdirethings:coal_t3",
-    "justdirethings:coal_t4"
+    "justdirethings:coal_t4",
+    "justdirethings:coalblock_t1",
+    "justdirethings:coalblock_t2",
+    "justdirethings:coalblock_t3",
+    "justdirethings:coalblock_t4",
+    "justdirethings:charcoal",
+    "justdirethings:raw_ferricore",
+    "justdirethings:ferricore_ingot",
+    "justdirethings:ferricore_pickaxe",
+    "justdirethings:ferricore_axe",
+    "justdirethings:ferricore_shovel",
+    "justdirethings:ferricore_hoe",
+    "justdirethings:ferricore_sword",
+    "justdirethings:bow_ferricore",
+    "justdirethings:ferricore_helmet",
+    "justdirethings:ferricore_chestplate",
+    "justdirethings:ferricore_leggings",
+    "justdirethings:ferricore_boots"
   ]
 }

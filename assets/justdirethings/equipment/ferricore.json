@@ -1,0 +1,14 @@
+{
+  "layers": {
+    "humanoid": [
+      {
+        "texture": "justdirethings:ferricore"
+      }
+    ],
+    "humanoid_leggings": [
+      {
+        "texture": "justdirethings:ferricore"
+      }
+    ]
+  }
+}

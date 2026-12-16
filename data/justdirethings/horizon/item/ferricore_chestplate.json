@@ -1,0 +1,26 @@
+{
+  "template": "minecraft:iron_chestplate",
+  "components": {
+    "minecraft:attribute_modifiers": [
+      {
+        "amount": 6.0,
+        "id": "minecraft:armor.chestplate",
+        "operation": "add_value",
+        "slot": "chest",
+        "type": "minecraft:armor"
+      }
+    ],
+    "minecraft:enchantable": {
+      "value": 9
+    },
+    "minecraft:equippable": {
+      "asset_id": "justdirethings:ferricore",
+      "equip_sound": "minecraft:item.armor.equip_iron",
+      "slot": "chest"
+    },
+    "minecraft:max_damage": 240,
+    "minecraft:repairable": {
+      "items": "#c:ingots/ferricore"
+    }
+  }
+}

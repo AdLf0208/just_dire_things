@@ -1,0 +1,26 @@
+{
+  "template": "minecraft:iron_leggings",
+  "components": {
+    "minecraft:attribute_modifiers": [
+      {
+        "amount": 5.0,
+        "id": "minecraft:armor.leggings",
+        "operation": "add_value",
+        "slot": "legs",
+        "type": "minecraft:armor"
+      }
+    ],
+    "minecraft:enchantable": {
+      "value": 9
+    },
+    "minecraft:equippable": {
+      "asset_id": "justdirethings:ferricore",
+      "equip_sound": "minecraft:item.armor.equip_iron",
+      "slot": "legs"
+    },
+    "minecraft:max_damage": 225,
+    "minecraft:repairable": {
+      "items": "#c:ingots/ferricore"
+    }
+  }
+}

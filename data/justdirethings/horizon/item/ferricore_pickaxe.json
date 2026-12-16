@@ -1,0 +1,41 @@
+{
+  "template": "minecraft:iron_pickaxe",
+  "components": {
+    "minecraft:attribute_modifiers": [
+      {
+        "amount": 3.5,
+        "id": "minecraft:base_attack_damage",
+        "operation": "add_value",
+        "slot": "mainhand",
+        "type": "minecraft:attack_damage"
+      },
+      {
+        "amount": -2.8,
+        "id": "minecraft:base_attack_speed",
+        "operation": "add_value",
+        "slot": "mainhand",
+        "type": "minecraft:attack_speed"
+      }
+    ],
+    "minecraft:enchantable": {
+      "value": 15
+    },
+    "minecraft:max_damage": 500,
+    "minecraft:repairable": {
+      "items": "#c:ingots/ferricore"
+    },
+    "minecraft:tool": {
+      "rules": [
+        {
+          "blocks": "#minecraft:incorrect_for_iron_tool",
+          "correct_for_drops": false
+        },
+        {
+          "blocks": "#minecraft:mineable/pickaxe",
+          "correct_for_drops": true,
+          "speed": 7.0
+        }
+      ]
+    }
+  }
+}

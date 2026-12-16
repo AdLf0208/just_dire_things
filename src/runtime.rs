@@ -378,6 +378,46 @@ mod tests {
     }
 
     #[test]
+    fn a_coal_block_is_nine_coals_at_its_tier_speed() {
+        // Slice 3 (gap 10): burn times are the jar's furnace_fuels data map
+        // (coalblock_t1 48,000 ticks), speeds are CoalBlock_T1..T4's
+        // getBurnSpeedMultiplier (2/4/8/16). t1 at speed 2: 48,000 fuel ticks
+        // x 15 FE = 720,000 FE over 48,000 / (4 x 2) = 6,000 ticks at 120 FE/t.
+        let mut generator = Generator::new();
+        let mut coal_block_fuel = one(fuel(48_000, 2.0));
+        let mut ticks = 0;
+        let mut total = 0;
+        loop {
+            let made = generator.tick(&mut || true, &mut coal_block_fuel);
+            if made == 0 {
+                break;
+            }
+            total += made;
+            ticks += 1;
+        }
+        assert_eq!(ticks, 6_000, "48,000 / (4 x 2)");
+        assert_eq!(total, 720_000, "48,000 fuel ticks x 15 FE");
+        assert_eq!(generator.fuel_multiplier, 2);
+        // The charcoal block (16,000 ticks, no speed class, so multiplier 1):
+        // 16,000 x 15 = 240,000 FE over 4,000 ticks at 60 FE/t.
+        let mut generator = Generator::new();
+        let mut fuel = one(fuel(16_000, 1.0));
+        let mut ticks = 0;
+        let mut total = 0;
+        loop {
+            let made = generator.tick(&mut || true, &mut fuel);
+            if made == 0 {
+                break;
+            }
+            total += made;
+            ticks += 1;
+        }
+        assert_eq!(ticks, 4_000, "16,000 / 4");
+        assert_eq!(total, 240_000, "16,000 fuel ticks x 15 FE");
+        assert_eq!(generator.fuel_multiplier, 1);
+    }
+
+    #[test]
     fn a_full_buffer_burns_no_fuel() {
         let mut generator = Generator {
             energy: CAPACITY,

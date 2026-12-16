@@ -5,7 +5,7 @@
 # approves publishing.
 id = "justdirethings"
 name = "Just Dire Things"
-version = "0.2.3"
+version = "0.2.7"
 description = """Just Dire Things for Horizon: the Simple Coal Generator and the four coals it burns.
 
 One block, one fuel slot, one insert-only FE buffer and one server tick, with the
@@ -21,5 +21,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

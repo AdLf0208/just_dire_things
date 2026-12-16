@@ -1,8 +1,10 @@
-# Just Dire Things for Horizon — slice 1: the Simple Coal Generator
+# Just Dire Things for Horizon
 
-A clean-room Rust rewrite of **Just Dire Things 1.5.7**'s Simple Coal Generator
-(`justdirethings:generatort1`) and the four coals it burns (`coal_t1..t4`) for
-Horizon (Minecraft Java 26.3). Ported from MIT source; see
+A clean-room Rust rewrite of **Just Dire Things 1.5.7** for
+Horizon (Minecraft Java 26.3): the Simple Coal Generator
+(`justdirethings:generatort1`) and the four coals it burns (`coal_t1..t4`), the
+redstone control, the coal blocks, the ferricore chain, the ferricore tools and
+armour. Ported from MIT source; see
 [`LICENSE-NOTICE.md`](LICENSE-NOTICE.md). Local-only until the maintainer
 approves publishing.
 
@@ -19,6 +21,16 @@ approves publishing.
   when the buffer is full and continuing seamlessly across fuel boundaries;
 - `/justdirethings info <x> <y> <z>` and `/justdirethings set <fe> <x> <y> <z>`
   (the latter a harness control).
+- slice 3 (0.2.4): the four coal blocks (`coalblock_t1..t4`) and the charcoal
+  block as placeable blocks and generator fuels (720,000 FE at multiplier 2 up
+  to 19,440,000 FE at multiplier 16; charcoal block 240,000 FE at multiplier 1),
+  with their compression/unpack recipes.
+- slice 5 (0.2.6): the six ferricore base tools (pickaxe, axe, shovel, hoe,
+  sword, bow) on vanilla tool templates with the FERRICORE tier's components.
+- slice 6 (0.2.7): the four ferricore armour pieces (helmet, chestplate,
+  leggings, boots) on vanilla armour templates with the FERRICORE tier's armour
+  points (2/6/5/2), durability (165/240/225/195), enchantability 9 and the
+  ferricore-ingot repair, with their shaped recipes, tags and worn layer.
 
 ## Not in this slice
 
@@ -37,11 +49,16 @@ This is a flat **SDK package** (Horizon's mod-API merge retired `.hnmod`): one
 # the pure logic, without the game
 cargo test
 
-# everything else, through the campaign's build slots
-ports/tools/build-slot.sh run --job jdt-pack --port ports/justdirethings \
-    --step build -- tools/package.sh          # build, check, deliver + hash
-ports/tools/build-slot.sh run --job jdt-check --port ports/justdirethings \
-    --step check -- cargo horizon-mod check justdirethings.hmod
+# everything else runs hosted (Tier G primary) on the author repo's
+# test/github-actions-justdirethings branch:
+bash ports/tools/gh-slice.sh prepare justdirethings   # exact slice bytes + workflow
+bash ports/tools/gh-slice.sh dispatch justdirethings  # RUN_ID
+bash ports/tools/gh-slice.sh watch-bg justdirethings <run-id> && \
+    bash ports/tools/gh-slice.sh await justdirethings <run-id>
+bash ports/tools/gh-slice.sh mirror justdirethings <run-id>
+
+# the delivered package (local packaging step, no game build):
+tools/package.sh                          # build, check, deliver + hash
 ```
 
 The fetched SDK (`.horizon/sdk/`, from any `cargo horizon-mod` command) is never
@@ -50,10 +67,11 @@ packed. Content sources are rebuilt from the jar with
 
 The deliverable is **`justdirethings.hmod` in this directory** (the package is
 the port: there is no separate content file and no `.hnmod`):
-`justdirethings 0.2.3 (native-mod, format native-1/0a875da…/e59da90…, for 26.3)`.
+`justdirethings 0.2.7 (native-mod, format native-1/7ec3f5b…/e59da90…, for 26.3)`.
 Its size, SHA-256, entry count and the reproducibility check are recorded in
-[`VALIDATION.md`](VALIDATION.md) — this file travels inside the package, so it
-cannot quote the package's own hash and stay true.
+[`VALIDATION.md`](VALIDATION.md) and [`RECEIPT.md`](RECEIPT.md) — this file
+travels inside the package, so it cannot quote the package's own hash and stay
+true.
 
 `tools/e2e.sh` is the in-game scenario, run on the game the launcher built from
 this package at the campaign pin:
