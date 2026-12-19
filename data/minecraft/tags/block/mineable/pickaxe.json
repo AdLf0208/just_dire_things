@@ -1,10 +1,13 @@
 {
   "values": [
     "justdirethings:generatort1",
+    "justdirethings:generatorfluidt1",
+    "justdirethings:energytransmitter",
     "justdirethings:coalblock_t1",
     "justdirethings:coalblock_t2",
     "justdirethings:coalblock_t3",
     "justdirethings:coalblock_t4",
-    "justdirethings:charcoal"
+    "justdirethings:charcoal",
+    "justdirethings:ferricore_block"
   ]
 }

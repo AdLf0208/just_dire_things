@@ -179,6 +179,192 @@ impl Generator {
         self.max_burn = self.max_burn.max(0);
         self.fuel_multiplier = self.fuel_multiplier.max(1);
     }
+
+    /// Whether the machine holds anything a fresh one does not, so a broken
+    /// one's item must carry it (the inverse of upstream `isDefaultSettings`):
+    /// the buffer, the burn in progress, the fuel's multiplier and the
+    /// redstone control's saved state.
+    #[must_use]
+    pub fn carries_settings(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+// --- the Simple Fuel Generator (slice 8, gap 3) ---
+
+/// The Fuel Generator's buffer (`GENERATOR_FLUID_T1_MAX_FE`, default 5,000,000 FE).
+pub const FUEL_CAPACITY: i32 = 5_000_000;
+/// Its tank (`GeneratorFluidT1BE.getMaxMB`): 4,000 mB, four buckets.
+pub const TANK_CAPACITY: i32 = 4_000;
+/// FE one mB of Blaze Ember (`refined_t2_fluid`) is worth
+/// (`FUEL_TIER2_FE_PER_MB`, default 450).
+pub const FUEL_TIER2_FE_PER_MB: i32 = 450;
+/// FE one mB of Voidflame (`refined_t3_fluid`) is worth (`FUEL_TIER3_FE_PER_MB`, 1,300).
+pub const FUEL_TIER3_FE_PER_MB: i32 = 1_300;
+/// FE one mB of Eclipse Ember (`refined_t4_fluid`) is worth (`FUEL_TIER4_FE_PER_MB`, 4,000).
+pub const FUEL_TIER4_FE_PER_MB: i32 = 4_000;
+
+/// What one mB of `fluid` is worth as generator fuel: upstream's `RefinedFuel`
+/// interface, which only the four refined fuels implement. `None` for every
+/// other fluid - water, lava, the *unrefined* fuels - which the tank may hold
+/// but the generator never burns.
+#[must_use]
+pub fn fe_per_mb(fluid: &str) -> Option<i32> {
+    match fluid {
+        "justdirethings:refined_t2_fluid" => Some(FUEL_TIER2_FE_PER_MB),
+        "justdirethings:refined_t3_fluid" => Some(FUEL_TIER3_FE_PER_MB),
+        "justdirethings:refined_t4_fluid" => Some(FUEL_TIER4_FE_PER_MB),
+        _ => None,
+    }
+}
+
+/// A bucket (`FluidType.BUCKET_VOLUME`): what one fluid container hands over.
+pub const BUCKET_VOLUME: i32 = 1000;
+
+/// How much of a container's `held` mB of `fluid` the tank takes this tick:
+/// upstream `handleItemStack`'s move - at most one bucket, only the fluid the
+/// tank already holds (or any into an empty one), and only what still fits, so
+/// a container is never half-emptied into a tank that cannot take it all.
+#[must_use]
+pub fn container_drain(tank: &Tank, fluid: &str, held: i32) -> i32 {
+    if held <= 0 {
+        return 0;
+    }
+    if tank.amount > 0 && tank.fluid.as_deref() != Some(fluid) {
+        return 0;
+    }
+    held.min(BUCKET_VOLUME).min(tank.room())
+}
+
+/// A machine's single tank: the fluid it holds (by id) and how many mB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tank {
+    /// The fluid's id, `None` when the tank is empty.
+    pub fluid: Option<String>,
+    /// How much of it, in mB.
+    pub amount: i32,
+}
+
+impl Tank {
+    /// An empty tank.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "pure API: the glue builds the tank from NBT, and the game build does not compile the tests"
+    )]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether it holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.amount <= 0
+    }
+
+    /// Room left for more fluid.
+    #[must_use]
+    pub fn room(&self) -> i32 {
+        (TANK_CAPACITY - self.amount).max(0)
+    }
+
+    /// NeoForge's `FluidTank.fill`: `amount` of `fluid` go in when the tank is
+    /// empty or holds the same fluid, up to its capacity. How much went in.
+    pub fn insert(&mut self, fluid: &str, amount: i32) -> i32 {
+        if amount <= 0 {
+            return 0;
+        }
+        if self.amount > 0 && self.fluid.as_deref() != Some(fluid) {
+            return 0;
+        }
+        let taken = amount.min(self.room());
+        if taken > 0 {
+            self.fluid = Some(fluid.to_owned());
+            self.amount += taken;
+        }
+        taken
+    }
+
+    /// Take up to `amount` out, as `FluidTank.drain`: what was drained.
+    pub fn extract(&mut self, amount: i32) -> i32 {
+        let taken = amount.clamp(0, self.amount.max(0));
+        self.amount -= taken;
+        if self.amount <= 0 {
+            *self = Self::default();
+        }
+        taken
+    }
+
+    /// Clamp what was read back from a save into a valid tank.
+    pub fn normalise(&mut self) {
+        self.amount = self.amount.clamp(0, TANK_CAPACITY);
+        if self.amount == 0 || self.fluid.is_none() {
+            *self = Self::default();
+        }
+    }
+}
+
+/// The Fuel Generator's saved state: upstream's `energy`, the tank, and the
+/// redstone control's three keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuelGenerator {
+    pub energy: i32,
+    pub tank: Tank,
+    pub redstone: RedstoneControl,
+}
+
+impl FuelGenerator {
+    /// The empty generator.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "pure API: the glue builds the state from NBT, and the game build does not compile the tests"
+    )]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Room in the buffer.
+    #[must_use]
+    pub fn room(&self) -> i32 {
+        (FUEL_CAPACITY - self.energy).max(0)
+    }
+
+    /// One server tick, as upstream's `doGenerate`: while the redstone gate
+    /// allows it and the tank holds a fuel, drain exactly one mB and store the
+    /// FE it is worth - but only when the whole worth fits in the buffer
+    /// (`canInsertEnergy` is asked for the full amount). Returns the FE made.
+    pub fn tick(&mut self, active: bool) -> i32 {
+        if !active || self.tank.is_empty() {
+            return 0;
+        }
+        let Some(fluid) = self.tank.fluid.as_deref() else {
+            return 0;
+        };
+        let Some(worth) = fe_per_mb(fluid) else {
+            return 0;
+        };
+        if worth <= 0 || self.room() < worth {
+            return 0;
+        }
+        self.tank.extract(1);
+        self.energy += worth;
+        worth
+    }
+
+    /// Clamp what was read back from a save into a valid state.
+    pub fn normalise(&mut self) {
+        self.energy = clamp_energy(self.energy, FUEL_CAPACITY);
+        self.tank.normalise();
+    }
+
+    /// Whether the machine holds anything a fresh one does not, so a broken
+    /// one's item must carry it (the inverse of upstream `isDefaultSettings`):
+    /// the buffer, the tank and the redstone control.
+    #[must_use]
+    pub fn carries_settings(&self) -> bool {
+        *self != Self::default()
+    }
 }
 
 /// Upstream `MiscHelpers.RedstoneMode`: what a machine reads before it burns.
@@ -281,18 +467,476 @@ impl RedstoneControl {
 /// Whether a tick's payload must be kept, or may be discarded: upstream's
 /// `setChanged` guard, as the block entity reply expresses it.
 ///
-/// A tick that produced nothing and pulled no fuel has nothing to say about the
-/// machine — unless it moved the redstone control, which is part of the same
-/// saved state. A discarded falling edge means the next rising edge is never
-/// seen, and `PULSE` then burns nothing again.
+/// A tick that produced nothing, pulled no fuel and pushed no FE has nothing to
+/// say about the machine — unless it moved the redstone control, which is part
+/// of the same saved state. A discarded falling edge means the next rising edge
+/// is never seen, and `PULSE` then burns nothing again.
 #[must_use]
 pub fn persists(
     produced: i32,
     pulled: u32,
+    pushed: i32,
     before: RedstoneControl,
     after: RedstoneControl,
 ) -> bool {
-    produced != 0 || pulled != 0 || before != after
+    produced != 0 || pulled != 0 || pushed != 0 || before != after
+}
+
+// --- the generator's menu (slice 14, gap 2) ---
+
+/// The four data slots the Simple Coal Generator's menu syncs, in upstream's
+/// order (`GeneratorT1BE.poweredMachineData`): the energy's low 16 bits, the
+/// energy above them, the burn's ticks left and the burn's full length.
+///
+/// A data slot crosses the network as vanilla's 16-bit short, which is why
+/// upstream splits the energy; `burnRemaining` and `maxBurn` fit one short.
+#[must_use]
+pub fn menu_data(energy: i32, burn_remaining: i32, max_burn: i32) -> [i32; 4] {
+    [energy & 0xFFFF, energy >> 16, burn_remaining, max_burn]
+}
+
+/// The energy the two energy data slots carry back, as a screen reading the
+/// menu's values reassembles it: the low slot unsigned, the high slot above.
+#[must_use]
+pub fn menu_energy(data: &[i32]) -> i32 {
+    let low = data.first().copied().unwrap_or(0) & 0xFFFF;
+    let high = data.get(1).copied().unwrap_or(0);
+    low | (high << 16)
+}
+
+// --- the fuel generator's menu (slice 15, gap 2) ---
+
+/// The five data slots the Simple Fuel Generator's menu syncs, in upstream's
+/// order: `PoweredMachineContainerData`'s energy pair, then
+/// `FluidContainerData`'s fluid id and amount pair.
+///
+/// A data slot crosses the network as vanilla's 16-bit short, which is why
+/// upstream splits the energy and the amount into two slots each; the fluid id
+/// is one short.
+#[must_use]
+pub fn fuel_menu_data(energy: i32, tank: &Tank) -> [i32; 5] {
+    [
+        energy & 0xFFFF,
+        energy >> 16,
+        fluid_data_id(tank.fluid.as_deref()),
+        tank.amount & 0xFFFF,
+        tank.amount >> 16,
+    ]
+}
+
+/// The tank amount the two tank data slots carry back, as a screen reading the
+/// menu's values reassembles it: the low slot unsigned, the high slot above.
+#[must_use]
+pub fn fuel_menu_amount(data: &[i32]) -> i32 {
+    let low = data.get(3).copied().unwrap_or(0) & 0xFFFF;
+    let high = data.get(4).copied().unwrap_or(0);
+    low | (high << 16)
+}
+
+/// The fluid id slot's value for a tank fluid: 0 for an empty tank, otherwise
+/// a stable 15-bit FNV-1a of the fluid's registry name.
+///
+/// Upstream sends `BuiltInRegistries.FLUID.getId(fluid)`, the numeric registry
+/// id. The pin exposes a fluid's name from its key but no numeric id, so the
+/// port derives one from the name: stable for a fluid across runs, distinct for
+/// the fluids this mod carries, and opaque to the client exactly as upstream's
+/// registry id is (the screen shows it as a number).
+#[must_use]
+pub fn fluid_data_id(fluid: Option<&str>) -> i32 {
+    let Some(fluid) = fluid else {
+        return 0;
+    };
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in fluid.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let id = (hash & 0x7FFF) as i32;
+    if id == 0 { 1 } else { id }
+}
+
+// --- the Energy Transmitter (slice 11, gap 4) ---
+
+/// The transmitter's buffer (`ENERGY_TRANSMITTER_T1_MAX_RF`, default 1,000,000 FE).
+pub const TRANSMITTER_CAPACITY: i32 = 1_000_000;
+/// The most FE one tick moves out of a source and into a sink
+/// (`ENERGY_TRANSMITTER_T1_RF_PER_TICK`, default 1,000; the port shares the
+/// budget across the faces rather than paying it per face).
+pub const TRANSMITTER_FE_PER_TICK: i32 = 1_000;
+/// The widest area the transmitter scans on one axis (`AreaAffectingBE`'s
+/// `maxRadius`, a double capped at 5 upstream).
+pub const TRANSMITTER_MAX_RADIUS: i32 = 5;
+/// The energy lost per block travelled, in percent
+/// (`ENERGY_TRANSMITTER_T1_LOSS_PER_BLOCK`, default 1.0).
+pub const TRANSMITTER_LOSS_PER_BLOCK: i32 = 1;
+
+/// What the transmitter does through one face.
+///
+/// Upstream has no per-face editor: its energy capability answers on the
+/// block's `facing` side only, and its GUI edits redstone, area and filter.
+/// This content block has no `facing` property at the pin, so the faces are
+/// the port's settings instead, saved beside the buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SideMode {
+    /// Pull from a neighbour that offers energy, push into one that takes it.
+    #[default]
+    Both,
+    /// Only pull.
+    Pull,
+    /// Only push.
+    Push,
+    /// Nothing.
+    Off,
+}
+
+impl SideMode {
+    /// Every mode, in the order the save stores them.
+    pub const ALL: [Self; 4] = [Self::Both, Self::Pull, Self::Push, Self::Off];
+
+    /// The saved value.
+    #[must_use]
+    pub fn ordinal(self) -> i32 {
+        match self {
+            Self::Both => 0,
+            Self::Pull => 1,
+            Self::Push => 2,
+            Self::Off => 3,
+        }
+    }
+
+    /// The mode a saved value names; an unknown one reads as the default.
+    #[must_use]
+    pub fn from_ordinal(ordinal: i32) -> Self {
+        match ordinal {
+            1 => Self::Pull,
+            2 => Self::Push,
+            3 => Self::Off,
+            _ => Self::Both,
+        }
+    }
+
+    /// The name the info line and the harness command use.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::Off => "off",
+        }
+    }
+
+    /// The mode a command's `<mode:word>` names, case-insensitively.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name().eq_ignore_ascii_case(text))
+    }
+
+    /// Whether the face pulls this tick.
+    #[must_use]
+    pub fn pulls(self) -> bool {
+        matches!(self, Self::Both | Self::Pull)
+    }
+
+    /// Whether the face pushes this tick.
+    #[must_use]
+    pub fn pushes(self) -> bool {
+        matches!(self, Self::Both | Self::Push)
+    }
+}
+
+/// A neighbour as the glue read it through one face: the energy it holds and
+/// the capacity of its buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Neighbour {
+    pub amount: i32,
+    pub capacity: i32,
+}
+
+/// What one face moves in a tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Move {
+    pub pull: i32,
+    pub push: i32,
+}
+
+/// The Energy Transmitter's saved state: its buffer, the redstone control,
+/// the six faces in `Direction::ALL`'s order (down, up, north, south, west,
+/// east), the area radius its scan uses (`AreaAffectingBE`) and the filter's
+/// two saved flags (`FilterableBE`'s `FilterData`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transmitter {
+    pub energy: i32,
+    pub redstone: RedstoneControl,
+    pub sides: [SideMode; 6],
+    /// The scan radius on every axis, `0..=TRANSMITTER_MAX_RADIUS` (upstream
+    /// keeps three radii and an offset; this port carries one radius and
+    /// upstream's default `y` offset of +1).
+    pub radius: i32,
+    /// Whether the filter's item list is an allowlist and whether it compares
+    /// components; the list itself is the block entity's nine filter slots.
+    pub filter: FilterSettings,
+}
+
+impl Transmitter {
+    /// The empty transmitter.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "pure API: the glue builds the state from NBT, and the game build does not compile the tests"
+    )]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Room in the buffer.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "pure API: the glue plans from what the host reports, and the game build does not compile the tests"
+    )]
+    pub fn room(&self) -> i32 {
+        (TRANSMITTER_CAPACITY - self.energy).max(0)
+    }
+
+    /// What each face moves this tick, from what the glue read of its neighbours.
+    ///
+    /// Pulls are planned first, into a virtual buffer, then pushes out of it,
+    /// so a push never spends energy the tick has not pulled yet. The two
+    /// budgets are separate (`maxReceive` and `maxExtract` are in upstream),
+    /// and a face that pulled does not push back in the same tick.
+    #[must_use]
+    pub fn plan(&self, neighbours: &[Option<Neighbour>; 6]) -> [Move; 6] {
+        let mut moves = [Move::default(); 6];
+        let mut buffer = self.energy;
+        let mut pull_budget = TRANSMITTER_FE_PER_TICK;
+        for (index, mode) in self.sides.iter().enumerate() {
+            if !mode.pulls() || pull_budget == 0 {
+                continue;
+            }
+            let Some(neighbour) = neighbours[index] else {
+                continue;
+            };
+            let want = neighbour
+                .amount
+                .max(0)
+                .min(pull_budget)
+                .min((TRANSMITTER_CAPACITY - buffer).max(0));
+            if want > 0 {
+                moves[index].pull = want;
+                buffer += want;
+                pull_budget -= want;
+            }
+        }
+        let mut push_budget = TRANSMITTER_FE_PER_TICK;
+        for (index, mode) in self.sides.iter().enumerate() {
+            if !mode.pushes() || push_budget == 0 || moves[index].pull > 0 {
+                continue;
+            }
+            let Some(neighbour) = neighbours[index] else {
+                continue;
+            };
+            let want = buffer
+                .max(0)
+                .min(push_budget)
+                .min((neighbour.capacity - neighbour.amount).max(0));
+            if want > 0 {
+                moves[index].push = want;
+                buffer -= want;
+                push_budget -= want;
+            }
+        }
+        moves
+    }
+
+    /// The positions the area scan visits, nearest first: the block's box
+    /// inflated by the saved radius on every axis, shifted up by upstream's
+    /// default `y` offset of 1 (`AreaAffectingData`), the block itself
+    /// excluded.
+    #[must_use]
+    pub fn area_positions(&self, origin: [i32; 3]) -> Vec<[i32; 3]> {
+        // The AABB starts at the block's box (one block wide) inflated by the
+        // radii, with the default offsets x/z 0 and y +1, so the integer
+        // positions run from origin + offset - radius to origin + offset +
+        // radius inclusive.
+        let radius = self.radius.clamp(0, TRANSMITTER_MAX_RADIUS);
+        let mut positions = Vec::new();
+        for x in origin[0] - radius..=origin[0] + radius {
+            for y in origin[1] + 1 - radius..=origin[1] + 1 + radius {
+                for z in origin[2] - radius..=origin[2] + radius {
+                    let at = [x, y, z];
+                    if at != origin {
+                        positions.push(at);
+                    }
+                }
+            }
+        }
+        positions.sort_by_key(|at| squared_distance(origin, *at));
+        positions
+    }
+
+    /// What reaches a receiver: `amount` less the per-block loss, in percent,
+    /// rounded down (upstream `calculateLoss`: `amt - floor(amt * loss * d / 100)`).
+    #[must_use]
+    pub fn loss(amount: i32, distance: i32) -> i32 {
+        let amount = amount.max(0);
+        let lost =
+            i64::from(amount) * i64::from(distance.max(0)) * i64::from(TRANSMITTER_LOSS_PER_BLOCK)
+                / 100;
+        let lost = i32::try_from(lost).unwrap_or(i32::MAX);
+        (amount - lost).max(0)
+    }
+
+    /// One area push: the amount that leaves the buffer and the amount that
+    /// reaches the receiver, the per-block loss destroyed on the way. `room`
+    /// is the receiver's free space; the buffer pays the full amount.
+    pub fn charge(&mut self, distance: i32, room: i32) -> Option<(i32, i32)> {
+        let send = self
+            .energy
+            .clamp(0, TRANSMITTER_FE_PER_TICK)
+            .min(room.max(0));
+        if send == 0 {
+            return None;
+        }
+        let receive = Self::loss(send, distance);
+        self.energy -= send;
+        Some((send, receive))
+    }
+
+    /// Clamp what was read back from a save into a valid state.
+    pub fn normalise(&mut self) {
+        self.energy = clamp_energy(self.energy, TRANSMITTER_CAPACITY);
+        self.radius = self.radius.clamp(0, TRANSMITTER_MAX_RADIUS);
+    }
+
+    /// Whether the machine holds anything a fresh one does not, so a broken
+    /// one's item must carry it (the inverse of upstream `isDefaultSettings`):
+    /// the buffer, the redstone control, the six faces, the area radius and
+    /// the filter's flags.
+    #[must_use]
+    pub fn carries_settings(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// The seven data slots the transmitter's menu syncs: the six faces in
+    /// `Direction::ALL`'s order (down, up, north, south, west, east), then the
+    /// redstone mode's saved ordinal.
+    ///
+    /// Upstream's `BaseMachineContainer` syncs the powered machine's energy
+    /// pair. The transmitter has no per-side editor upstream (its GUI edits
+    /// redstone, area and filter), and this port's faces are its own settings,
+    /// edited by `/justdirethings side`: the menu shows them, and the mode,
+    /// instead.
+    #[must_use]
+    pub fn menu_data(&self) -> [i32; 7] {
+        let mut data = [0; 7];
+        for (slot, mode) in data.iter_mut().zip(self.sides) {
+            *slot = mode.ordinal();
+        }
+        data[6] = self.redstone.mode.ordinal();
+        data
+    }
+}
+
+/// The squared distance between two positions, the area scan's sort key
+/// (upstream sorts its box stream by `distSqr`).
+fn squared_distance(from: [i32; 3], to: [i32; 3]) -> i64 {
+    let dx = i64::from(to[0]) - i64::from(from[0]);
+    let dy = i64::from(to[1]) - i64::from(from[1]);
+    let dz = i64::from(to[2]) - i64::from(from[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+// --- the transmitter's filter (slice 18, gap 4) ---
+
+/// One filled filter slot as matching sees it: the item and, when the filter
+/// compares components, its component patch as a stable key (upstream
+/// `ItemStackKey`: the item holder and, only with `compareNBT`, the patch).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterEntry {
+    pub item: String,
+    pub components: Option<String>,
+}
+
+impl FilterEntry {
+    /// Upstream `ItemStackKey.equals`: the same item, and - only when the
+    /// filter compares components - the same patch.
+    fn matches(&self, item: &str, components: Option<&str>, compare_nbt: bool) -> bool {
+        self.item == item && (!compare_nbt || self.components.as_deref() == components)
+    }
+}
+
+/// Upstream `FilterData`'s saved flags: whether the list is an allowlist
+/// (false, the default, makes it a blocklist) and whether a stack's components
+/// are part of its key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterSettings {
+    pub allowlist: bool,
+    pub compare_nbt: bool,
+}
+
+impl FilterSettings {
+    /// Upstream `isStackValidFilter`: a listed stack passes exactly when the
+    /// list is an allowlist, an unlisted one exactly when it is not.
+    #[must_use]
+    pub fn accepts(&self, entries: &[FilterEntry], item: &str, components: Option<&str>) -> bool {
+        let listed = entries
+            .iter()
+            .any(|entry| entry.matches(item, components, self.compare_nbt));
+        if listed {
+            self.allowlist
+        } else {
+            !self.allowlist
+        }
+    }
+
+    /// The info line's filter field: whether the list allows or denies, what a
+    /// key compares, and the listed items.
+    #[must_use]
+    pub fn describe(&self, items: &[String]) -> String {
+        format!(
+            "{}{} [{}]",
+            if self.allowlist { "allow" } else { "deny" },
+            if self.compare_nbt { "nbt" } else { "item" },
+            items.join(" ")
+        )
+    }
+}
+
+// --- the generators' push into neighbours (slice 12, gap 1) ---
+
+/// The most FE the Simple Coal Generator offers one neighbour per tick:
+/// `GENERATOR_T1_FE_PER_TICK × 10`, upstream `providePowerAdjacent`.
+pub const PUSH_PER_NEIGHBOUR: i32 = 10_000;
+/// The Fuel Generator's offer: `GENERATOR_FLUID_T1_FE_PER_TICK × 10`.
+pub const FUEL_PUSH_PER_NEIGHBOUR: i32 = 50_000;
+
+/// What one push tick gives each face, in `Direction::ALL` order.
+///
+/// Upstream `providePowerAdjacent` walks the six directions, asks each adjacent
+/// FE handler how much of `fePerTick × 10` it would take
+/// (`receiveEnergy(..., simulate)`), extracts that from its own buffer and
+/// inserts it. The buffer drains as it goes, so a nearly empty buffer favours
+/// the earlier face - the order is part of the rule, not an accident.
+/// `receivers[i]` is face i's neighbour when the block there has an FE handler.
+/// The amounts are upper bounds: a receiver's own per-call limit can still take
+/// less, and the glue deducts only what it actually took.
+#[must_use]
+pub fn push_out(energy: i32, per_neighbour: i32, receivers: &[Option<Neighbour>; 6]) -> [i32; 6] {
+    let mut left = energy.max(0);
+    let mut moves = [0; 6];
+    for (index, receiver) in receivers.iter().enumerate() {
+        let Some(receiver) = receiver else { continue };
+        let room = (receiver.capacity - receiver.amount).max(0);
+        let gave = room.min(per_neighbour.max(0)).min(left);
+        if gave > 0 {
+            moves[index] = gave;
+            left -= gave;
+        }
+    }
+    moves
 }
 
 #[cfg(test)]
@@ -804,17 +1448,861 @@ mod tests {
             ..before
         };
         assert!(
-            persists(0, 0, before, after),
+            persists(0, 0, 0, before, after),
             "a falling edge with no burn must still be written back"
         );
         assert!(
-            !persists(0, 0, before, before),
+            !persists(0, 0, 0, before, before),
             "a tick that changed nothing is not written back"
         );
-        assert!(persists(60, 1, before, before), "a burn is written back");
+        assert!(persists(60, 1, 0, before, before), "a burn is written back");
         assert!(
-            persists(0, 1, before, before),
+            persists(0, 1, 0, before, before),
             "a fuel pulled but not yet paid is written back"
+        );
+        assert!(persists(0, 0, 60, before, before), "a push is written back");
+    }
+
+    // --- the Simple Fuel Generator (slice 8) ---
+
+    #[test]
+    fn the_fuel_generators_numbers_are_upstreams() {
+        assert_eq!(FUEL_CAPACITY, 5_000_000, "GENERATOR_FLUID_T1_MAX_FE");
+        assert_eq!(TANK_CAPACITY, 4_000, "GeneratorFluidT1BE.getMaxMB");
+        // RefinedFuel.fePerMb() per tier, from Config's defaults.
+        assert_eq!(fe_per_mb("justdirethings:refined_t2_fluid"), Some(450));
+        assert_eq!(fe_per_mb("justdirethings:refined_t3_fluid"), Some(1_300));
+        assert_eq!(fe_per_mb("justdirethings:refined_t4_fluid"), Some(4_000));
+        // Only the refined fuels implement RefinedFuel: everything else is 0.
+        for other in [
+            "minecraft:water",
+            "minecraft:lava",
+            "justdirethings:unrefined_t2_fluid",
+            "justdirethings:polymorphic_fluid",
+        ] {
+            assert_eq!(fe_per_mb(other), None, "{other} is not a refined fuel");
+        }
+    }
+
+    #[test]
+    fn one_mb_of_blaze_ember_pays_450_fe_and_one_tick_burns_exactly_one_mb() {
+        let mut generator = FuelGenerator::new();
+        generator.tank.insert("justdirethings:refined_t2_fluid", 10);
+        let mut total = 0;
+        let mut ticks = 0;
+        while generator.tick(true) > 0 {
+            total += 450;
+            ticks += 1;
+        }
+        assert_eq!(ticks, 10, "one mB per tick");
+        assert_eq!(total, 4_500, "10 mB x 450 FE");
+        assert_eq!(generator.energy, 4_500);
+        assert!(generator.tank.is_empty(), "the tank drained exactly");
+    }
+
+    #[test]
+    fn the_tiers_pay_their_own_fe_per_mb() {
+        for (fluid, worth) in [
+            ("justdirethings:refined_t2_fluid", 450),
+            ("justdirethings:refined_t3_fluid", 1_300),
+            ("justdirethings:refined_t4_fluid", 4_000),
+        ] {
+            let mut generator = FuelGenerator::new();
+            generator.tank.insert(fluid, 1);
+            assert_eq!(generator.tick(true), worth, "{fluid}");
+            assert!(generator.tank.is_empty());
+            assert_eq!(generator.energy, worth);
+        }
+    }
+
+    #[test]
+    fn a_burn_the_buffer_cannot_pay_for_does_not_happen() {
+        // Upstream asks canInsertEnergy for the *whole* fePerTick: 449 FE of
+        // room cannot pay a 450 FE mB, so the mB stays in the tank.
+        let mut generator = FuelGenerator {
+            energy: FUEL_CAPACITY - 449,
+            ..FuelGenerator::new()
+        };
+        generator.tank.insert("justdirethings:refined_t2_fluid", 1);
+        assert_eq!(generator.tick(true), 0);
+        assert_eq!(generator.tank.amount, 1, "nothing was drained");
+        // One more FE of room and the same mB burns.
+        generator.energy = FUEL_CAPACITY - 450;
+        assert_eq!(generator.tick(true), 450);
+        assert_eq!(generator.energy, FUEL_CAPACITY);
+        assert!(generator.tank.is_empty());
+    }
+
+    #[test]
+    fn a_full_buffer_burns_nothing() {
+        let mut generator = FuelGenerator {
+            energy: FUEL_CAPACITY,
+            ..FuelGenerator::new()
+        };
+        generator
+            .tank
+            .insert("justdirethings:refined_t4_fluid", 100);
+        assert_eq!(generator.tick(true), 0);
+        assert_eq!(generator.tank.amount, 100);
+        assert_eq!(generator.energy, FUEL_CAPACITY);
+    }
+
+    #[test]
+    fn a_fluid_that_is_no_fuel_is_held_but_never_burnt() {
+        let mut generator = FuelGenerator::new();
+        generator.tank.insert("minecraft:water", 1_000);
+        for _ in 0..40 {
+            assert_eq!(generator.tick(true), 0);
+        }
+        assert_eq!(generator.energy, 0, "water made no FE");
+        assert_eq!(generator.tank.amount, 1_000, "and the water is still there");
+        assert_eq!(generator.tank.fluid.as_deref(), Some("minecraft:water"));
+    }
+
+    #[test]
+    fn the_redstone_gate_stops_the_burn() {
+        let mut generator = FuelGenerator::new();
+        generator.tank.insert("justdirethings:refined_t2_fluid", 5);
+        assert_eq!(
+            generator.tick(false),
+            0,
+            "a gated-off machine burns nothing"
+        );
+        assert_eq!(generator.tank.amount, 5);
+        assert_eq!(generator.tick(true), 450);
+    }
+
+    #[test]
+    fn the_tank_takes_one_fluid_up_to_its_capacity() {
+        let mut tank = Tank::new();
+        assert_eq!(tank.insert("minecraft:water", 1_000), 1_000);
+        assert_eq!(
+            tank.insert("minecraft:lava", 500),
+            0,
+            "another fluid is refused"
+        );
+        assert_eq!(tank.insert("minecraft:water", 5_000), 3_000, "up to 4,000");
+        assert_eq!(tank.amount, TANK_CAPACITY);
+        assert_eq!(tank.insert("minecraft:water", 1), 0, "the tank is full");
+        assert_eq!(tank.extract(2_500), 2_500);
+        assert_eq!(tank.amount, 1_500);
+        assert_eq!(tank.extract(9_999), 1_500, "it gives only what it holds");
+        assert!(tank.is_empty());
+        assert_eq!(tank.fluid, None, "an emptied tank forgets its fluid");
+    }
+
+    #[test]
+    fn normalise_clamps_the_fuel_generators_save() {
+        let mut generator = FuelGenerator {
+            energy: FUEL_CAPACITY + 1,
+            tank: Tank {
+                fluid: Some("minecraft:water".to_owned()),
+                amount: TANK_CAPACITY + 10,
+            },
+            ..FuelGenerator::new()
+        };
+        generator.normalise();
+        assert_eq!(generator.energy, FUEL_CAPACITY);
+        assert_eq!(generator.tank.amount, TANK_CAPACITY);
+        // A save with an amount but no fluid, or a fluid but no amount, is empty.
+        for tank in [
+            Tank {
+                fluid: None,
+                amount: 500,
+            },
+            Tank {
+                fluid: Some("minecraft:water".to_owned()),
+                amount: 0,
+            },
+            Tank {
+                fluid: Some("minecraft:water".to_owned()),
+                amount: -5,
+            },
+        ] {
+            let mut generator = FuelGenerator {
+                tank,
+                ..FuelGenerator::new()
+            };
+            generator.normalise();
+            assert!(generator.tank.is_empty(), "{generator:?}");
+            assert_eq!(generator.tank.fluid, None);
+        }
+    }
+
+    // --- the fuel slot's container drain (slice 9, gap 3b) ---
+
+    #[test]
+    fn a_bucket_of_blaze_ember_empties_into_the_tank() {
+        let tank = Tank::new();
+        assert_eq!(
+            container_drain(&tank, "justdirethings:refined_t2_fluid", 1_000),
+            1_000
+        );
+    }
+
+    #[test]
+    fn a_container_gives_at_most_one_bucket_a_tick() {
+        assert_eq!(
+            container_drain(&Tank::new(), "justdirethings:refined_t2_fluid", 4_000),
+            BUCKET_VOLUME
+        );
+    }
+
+    #[test]
+    fn the_tank_takes_only_its_room_and_only_its_fluid() {
+        let mut tank = Tank::new();
+        tank.insert("minecraft:water", 3_500);
+        assert_eq!(
+            container_drain(&tank, "minecraft:water", 1_000),
+            500,
+            "only the room left"
+        );
+        assert_eq!(
+            container_drain(&tank, "justdirethings:refined_t2_fluid", 1_000),
+            0,
+            "another fluid than the tank holds"
+        );
+        let mut full = Tank::new();
+        full.insert("minecraft:water", TANK_CAPACITY);
+        assert_eq!(
+            container_drain(&full, "minecraft:water", 1_000),
+            0,
+            "a full tank takes nothing"
+        );
+        assert_eq!(
+            container_drain(&Tank::new(), "minecraft:water", 0),
+            0,
+            "an empty container gives nothing"
+        );
+    }
+
+    // --- the Energy Transmitter (slice 11, gap 4) ---
+
+    fn transmitter(energy: i32, sides: [SideMode; 6]) -> Transmitter {
+        Transmitter {
+            energy,
+            sides,
+            ..Transmitter::new()
+        }
+    }
+
+    fn neighbour(amount: i32, capacity: i32) -> Option<Neighbour> {
+        Some(Neighbour { amount, capacity })
+    }
+
+    #[test]
+    fn the_transmitters_numbers_are_upstreams() {
+        assert_eq!(
+            TRANSMITTER_CAPACITY, 1_000_000,
+            "ENERGY_TRANSMITTER_T1_MAX_RF"
+        );
+        assert_eq!(
+            TRANSMITTER_FE_PER_TICK, 1_000,
+            "ENERGY_TRANSMITTER_T1_RF_PER_TICK"
+        );
+        assert_eq!(Transmitter::new().sides, [SideMode::Both; 6]);
+        assert_eq!(Transmitter::new().room(), TRANSMITTER_CAPACITY);
+    }
+
+    #[test]
+    fn the_side_modes_round_trip_the_save() {
+        assert_eq!(
+            SideMode::ALL.map(SideMode::name),
+            ["both", "pull", "push", "off"]
+        );
+        for (ordinal, mode) in SideMode::ALL.into_iter().enumerate() {
+            assert_eq!(mode.ordinal(), ordinal as i32);
+            assert_eq!(SideMode::from_ordinal(ordinal as i32), mode);
+            assert_eq!(SideMode::parse(mode.name()), Some(mode));
+        }
+        assert_eq!(SideMode::parse("PULL"), Some(SideMode::Pull));
+        assert_eq!(SideMode::parse("silly"), None);
+        assert_eq!(SideMode::from_ordinal(99), SideMode::Both);
+    }
+
+    #[test]
+    fn a_face_switched_off_moves_nothing() {
+        let mut sides = [SideMode::Off; 6];
+        sides[5] = SideMode::Push;
+        let t = transmitter(500, sides);
+        let mut neighbours = [None; 6];
+        neighbours[5] = neighbour(0, 10_000);
+        neighbours[4] = neighbour(10_000, 10_000);
+        let moves = t.plan(&neighbours);
+        assert_eq!(moves[5].push, 500, "the push face sends what it holds");
+        assert_eq!(
+            moves[4],
+            Move::default(),
+            "the off face beside energy moves nothing"
+        );
+    }
+
+    #[test]
+    fn a_pull_takes_only_what_the_source_holds_and_the_buffer_fits() {
+        let mut sides = [SideMode::Off; 6];
+        sides[0] = SideMode::Pull;
+        let t = transmitter(TRANSMITTER_CAPACITY - 10, sides);
+        let mut neighbours = [None; 6];
+        neighbours[0] = neighbour(500, 10_000);
+        assert_eq!(t.plan(&neighbours)[0].pull, 10, "only the room left");
+        let t = transmitter(0, sides);
+        neighbours[0] = neighbour(500, 10_000);
+        assert_eq!(
+            t.plan(&neighbours)[0].pull,
+            500,
+            "only what the source holds"
+        );
+        neighbours[0] = neighbour(50_000, 50_000);
+        assert_eq!(
+            t.plan(&neighbours)[0].pull,
+            TRANSMITTER_FE_PER_TICK,
+            "only the per-tick budget"
+        );
+    }
+
+    #[test]
+    fn a_push_moves_only_into_the_receivers_room() {
+        let mut sides = [SideMode::Off; 6];
+        sides[1] = SideMode::Push;
+        let t = transmitter(800, sides);
+        let mut neighbours = [None; 6];
+        neighbours[1] = neighbour(9_990, 10_000);
+        assert_eq!(t.plan(&neighbours)[1].push, 10, "only the receiver's room");
+        neighbours[1] = neighbour(0, 10_000);
+        assert_eq!(
+            t.plan(&neighbours)[1].push,
+            800,
+            "only what the buffer holds"
+        );
+        let t = transmitter(5_000, sides);
+        assert_eq!(
+            t.plan(&neighbours)[1].push,
+            TRANSMITTER_FE_PER_TICK,
+            "only the per-tick budget"
+        );
+    }
+
+    #[test]
+    fn the_per_tick_budgets_are_shared_across_faces() {
+        // Six pull faces beside six full sources move 1,000 FE in total, not 6,000.
+        let t = transmitter(0, [SideMode::Pull; 6]);
+        let neighbours = [neighbour(10_000, 10_000); 6];
+        let moves = t.plan(&neighbours);
+        assert_eq!(
+            moves.iter().map(|m| m.pull).sum::<i32>(),
+            TRANSMITTER_FE_PER_TICK
+        );
+        // The push budget is its own: 1,000 in and 1,000 out per tick.
+        let t = transmitter(1_000, [SideMode::Both; 6]);
+        let moves = t.plan(&neighbours);
+        assert!(moves.iter().map(|m| m.push).sum::<i32>() <= TRANSMITTER_FE_PER_TICK);
+    }
+
+    #[test]
+    fn a_plan_creates_and_destroys_no_energy() {
+        let t = transmitter(700, [SideMode::Both; 6]);
+        let mut neighbours = [None; 6];
+        neighbours[0] = neighbour(300, 1_000);
+        neighbours[1] = neighbour(0, 5_000);
+        neighbours[2] = neighbour(2_000, 2_000);
+        let moves = t.plan(&neighbours);
+        let pulled: i32 = moves.iter().map(|m| m.pull).sum();
+        let pushed: i32 = moves.iter().map(|m| m.push).sum();
+        let after = t.energy + pulled - pushed;
+        assert!(
+            (0..=TRANSMITTER_CAPACITY).contains(&after),
+            "the virtual buffer stays valid: {after}"
+        );
+        // Every FE a face gives up is one the buffer gets back, and never more
+        // than the neighbour held or the receiver's room.
+        for (index, m) in moves.iter().enumerate() {
+            if let Some(n) = neighbours[index] {
+                assert!(m.pull <= n.amount, "face {index} pulls {m:?} of {n:?}");
+                assert!(
+                    m.push <= (n.capacity - n.amount).max(0),
+                    "face {index} pushes {m:?} into {n:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pulled_face_is_not_pushed_back_in_the_same_tick() {
+        let mut sides = [SideMode::Off; 6];
+        sides[0] = SideMode::Both;
+        let t = transmitter(0, sides);
+        let mut neighbours = [None; 6];
+        neighbours[0] = neighbour(1_000, 1_000);
+        let moves = t.plan(&neighbours);
+        assert_eq!(moves[0].pull, 1_000, "the face pulls");
+        assert_eq!(moves[0].push, 0, "and does not push it back");
+    }
+
+    #[test]
+    fn an_empty_network_plans_nothing() {
+        let t = transmitter(0, [SideMode::Both; 6]);
+        assert_eq!(t.plan(&[None; 6]), [Move::default(); 6]);
+    }
+
+    #[test]
+    fn a_full_buffer_pulls_nothing() {
+        let t = transmitter(TRANSMITTER_CAPACITY, [SideMode::Pull; 6]);
+        let neighbours = [neighbour(10_000, 10_000); 6];
+        assert_eq!(t.plan(&neighbours), [Move::default(); 6]);
+    }
+
+    #[test]
+    fn normalise_clamps_the_transmitters_save() {
+        let mut t = transmitter(-5, [SideMode::Both; 6]);
+        t.normalise();
+        assert_eq!(t.energy, 0);
+        let mut t = transmitter(TRANSMITTER_CAPACITY + 1, [SideMode::Both; 6]);
+        t.normalise();
+        assert_eq!(t.energy, TRANSMITTER_CAPACITY);
+    }
+
+    // --- the transmitter's menu (slice 16, gap 4) ---
+
+    #[test]
+    fn the_transmitters_menu_lays_out_the_six_faces_then_the_redstone_mode() {
+        // The data slots are the six faces in Direction::ALL's order (down, up,
+        // north, south, west, east) followed by RedstoneMode's saved ordinal
+        // (ignored 0, low 1, high 2, pulse 3).
+        let t = Transmitter {
+            sides: [
+                SideMode::Both,
+                SideMode::Pull,
+                SideMode::Push,
+                SideMode::Off,
+                SideMode::Pull,
+                SideMode::Both,
+            ],
+            redstone: RedstoneControl {
+                mode: RedstoneMode::High,
+                ..RedstoneControl::default()
+            },
+            ..Transmitter::new()
+        };
+        assert_eq!(t.menu_data(), [0, 1, 2, 3, 1, 0, 2]);
+    }
+
+    #[test]
+    fn the_transmitters_menu_data_follows_a_side_change() {
+        let mut t = Transmitter::new();
+        assert_eq!(t.menu_data(), [0, 0, 0, 0, 0, 0, 0], "a fresh transmitter");
+        // The west face is index 4 (down, up, north, south, west, east).
+        t.sides[4] = SideMode::Off;
+        assert_eq!(t.menu_data()[4], 3, "the west face is slot 4");
+        assert_eq!(&t.menu_data()[..4], &[0, 0, 0, 0], "no other face moved");
+        assert_eq!(
+            &t.menu_data()[5..],
+            &[0, 0],
+            "nor the east face or the mode"
+        );
+    }
+
+    #[test]
+    fn the_transmitters_menu_data_round_trips_the_saved_state() {
+        for mode in SideMode::ALL {
+            for index in 0..6 {
+                let mut sides = [SideMode::Both; 6];
+                sides[index] = mode;
+                let data = transmitter(0, sides).menu_data();
+                assert_eq!(
+                    SideMode::from_ordinal(data[index]),
+                    mode,
+                    "face {index} as {mode:?}"
+                );
+            }
+        }
+        for mode in RedstoneMode::ALL {
+            let t = Transmitter {
+                redstone: RedstoneControl {
+                    mode,
+                    ..RedstoneControl::default()
+                },
+                ..Transmitter::new()
+            };
+            assert_eq!(RedstoneMode::from_ordinal(t.menu_data()[6]), mode);
+        }
+    }
+
+    // --- the transmitter's area scan with loss (slice 17, gap 4) ---
+
+    fn area_transmitter(radius: i32) -> Transmitter {
+        let mut t = Transmitter::new();
+        t.radius = radius;
+        t
+    }
+
+    #[test]
+    fn the_area_is_upstreams_inflated_box_sorted_by_distance() {
+        // AreaAffectingData: the block's box inflated by the radii, the
+        // default offset (0, 1, 0), the stream sorted by squared distance.
+        let t = area_transmitter(1);
+        let positions = t.area_positions([0, 0, 0]);
+        assert_eq!(positions.len(), 26, "3x3x3 minus the block");
+        assert!(!positions.contains(&[0, 0, 0]), "not the block itself");
+        assert!(positions.contains(&[0, 2, 0]), "the y offset is +1");
+        assert!(!positions.contains(&[0, -1, 0]), "nothing below it");
+        let distances: Vec<i64> = positions
+            .iter()
+            .map(|p| p.iter().map(|v| i64::from(*v) * i64::from(*v)).sum())
+            .collect();
+        assert!(distances.windows(2).all(|w| w[0] <= w[1]), "sorted");
+        assert_eq!(positions.first(), Some(&[-1, 0, 0]), "x,y,z tie order");
+        let t = area_transmitter(TRANSMITTER_MAX_RADIUS);
+        let positions = t.area_positions([10, 100, 10]);
+        assert!(positions.contains(&[15, 100, 10]), "the +5 edge");
+        assert!(positions.contains(&[5, 100, 10]), "the -5 edge");
+        assert!(!positions.contains(&[16, 100, 10]), "nothing past 5");
+    }
+
+    #[test]
+    fn the_area_radius_is_clamped_to_upstreams_five() {
+        assert_eq!(Transmitter::new().radius, 0, "the default");
+        let mut t = area_transmitter(-3);
+        t.normalise();
+        assert_eq!(t.radius, 0);
+        let mut t = area_transmitter(12);
+        t.normalise();
+        assert_eq!(t.radius, TRANSMITTER_MAX_RADIUS);
+        assert!(area_transmitter(1).carries_settings(), "a setting");
+    }
+
+    #[test]
+    fn the_loss_is_one_percent_per_block_rounded_down() {
+        // calculateLoss: amt - floor(amt * 1.0 % * |distManhattan|)
+        assert_eq!(Transmitter::loss(1_000, 0), 1_000, "no distance");
+        assert_eq!(Transmitter::loss(1_000, 2), 980);
+        assert_eq!(Transmitter::loss(1_000, 4), 960);
+        assert_eq!(Transmitter::loss(1_000, 5), 950);
+        assert_eq!(Transmitter::loss(101, 1), 100, "1 lost");
+        assert_eq!(Transmitter::loss(99, 1), 99, "0 lost");
+    }
+
+    #[test]
+    fn a_charge_sends_the_full_amount_and_credits_the_lossy_one() {
+        let mut t = transmitter(2_500, [SideMode::Off; 6]);
+        assert_eq!(t.charge(2, 10_000), Some((1_000, 980)), "2 % lost");
+        assert_eq!(t.energy, 1_500, "the buffer paid");
+        assert_eq!(t.charge(4, 300), Some((300, 288)), "4 % lost");
+        assert_eq!(t.energy, 1_200);
+        let mut t = transmitter(500, [SideMode::Off; 6]);
+        assert_eq!(t.charge(5, 10_000), Some((500, 475)));
+        assert_eq!(t.energy, 0);
+        assert_eq!(t.charge(5, 10_000), None, "nothing to send");
+        assert_eq!(t.charge(5, 0), None, "no room");
+    }
+
+    // --- the generators' push into neighbours (slice 12, gap 1) ---
+
+    #[test]
+    fn the_push_offer_is_ten_times_the_fe_per_tick() {
+        // Config.GENERATOR_T1_FE_PER_TICK (1,000) and GENERATOR_FLUID_T1_FE_PER_TICK
+        // (5,000), the rate each generator offers per face.
+        assert_eq!(PUSH_PER_NEIGHBOUR, 10_000, "GENERATOR_T1_FE_PER_TICK x 10");
+        assert_eq!(
+            FUEL_PUSH_PER_NEIGHBOUR, 50_000,
+            "GENERATOR_FLUID_T1_FE_PER_TICK x 10"
+        );
+    }
+
+    #[test]
+    fn a_push_gives_each_receiver_at_most_the_offer() {
+        let receivers = [neighbour(0, 1_000_000); 6];
+        let moves = push_out(1_000_000, PUSH_PER_NEIGHBOUR, &receivers);
+        assert_eq!(moves, [PUSH_PER_NEIGHBOUR; 6]);
+    }
+
+    #[test]
+    fn a_push_drains_the_buffer_in_face_order() {
+        // Direction::ALL is down, up, north, south, west, east: with 15,000 FE
+        // the west face (index 4) takes the whole offer and the east the rest.
+        let mut receivers = [None; 6];
+        receivers[4] = neighbour(0, 1_000_000);
+        receivers[5] = neighbour(0, 1_000_000);
+        let moves = push_out(15_000, PUSH_PER_NEIGHBOUR, &receivers);
+        assert_eq!(moves[4], 10_000);
+        assert_eq!(moves[5], 5_000);
+        assert_eq!(moves.iter().sum::<i32>(), 15_000);
+    }
+
+    #[test]
+    fn a_generator_push_moves_only_into_the_receivers_room() {
+        let mut receivers = [None; 6];
+        receivers[0] = neighbour(9_990, 10_000);
+        assert_eq!(push_out(50_000, PUSH_PER_NEIGHBOUR, &receivers)[0], 10);
+        receivers[0] = neighbour(10_000, 10_000);
+        assert_eq!(
+            push_out(50_000, PUSH_PER_NEIGHBOUR, &receivers)[0],
+            0,
+            "a full receiver takes nothing"
+        );
+    }
+
+    #[test]
+    fn an_empty_buffer_pushes_nothing() {
+        let receivers = [neighbour(0, 1_000_000); 6];
+        assert_eq!(push_out(0, PUSH_PER_NEIGHBOUR, &receivers), [0; 6]);
+        assert_eq!(push_out(-5, PUSH_PER_NEIGHBOUR, &receivers), [0; 6]);
+    }
+
+    #[test]
+    fn a_push_creates_and_destroys_no_energy() {
+        let mut receivers = [None; 6];
+        receivers[0] = neighbour(300, 1_000);
+        receivers[1] = neighbour(0, 5_000);
+        receivers[2] = neighbour(2_000, 2_000);
+        receivers[4] = neighbour(50_000, 50_000);
+        let moves = push_out(12_345, PUSH_PER_NEIGHBOUR, &receivers);
+        assert!(moves.iter().sum::<i32>() <= 12_345);
+        for (index, moved) in moves.iter().enumerate() {
+            match receivers[index] {
+                Some(n) => {
+                    assert!(*moved <= (n.capacity - n.amount).max(0), "face {index}");
+                    assert!(*moved <= PUSH_PER_NEIGHBOUR, "face {index}");
+                }
+                None => assert_eq!(*moved, 0, "an empty face moves nothing"),
+            }
+        }
+    }
+
+    // --- what a broken machine carries (slice 13, gap 11) ---
+
+    #[test]
+    fn only_a_changed_machine_carries_its_settings() {
+        // Upstream `isDefaultSettings()`: the drops are the plain block item
+        // unless the machine holds something. Each saved family counts.
+        assert!(!Generator::new().carries_settings());
+        assert!(
+            Generator {
+                energy: 1,
+                ..Generator::new()
+            }
+            .carries_settings(),
+            "a buffer"
+        );
+        assert!(
+            Generator {
+                fe_remaining: 60,
+                ..Generator::new()
+            }
+            .carries_settings(),
+            "a burn in progress"
+        );
+        assert!(
+            Generator {
+                fuel_multiplier: 2,
+                ..Generator::new()
+            }
+            .carries_settings(),
+            "the fuel's speed"
+        );
+        assert!(
+            Generator {
+                redstone: RedstoneControl {
+                    mode: RedstoneMode::High,
+                    ..RedstoneControl::default()
+                },
+                ..Generator::new()
+            }
+            .carries_settings(),
+            "the redstone mode"
+        );
+
+        assert!(!FuelGenerator::new().carries_settings());
+        assert!(
+            FuelGenerator {
+                energy: 1,
+                ..FuelGenerator::new()
+            }
+            .carries_settings()
+        );
+        let mut tanked = FuelGenerator::new();
+        tanked.tank.insert("minecraft:water", 1);
+        assert!(tanked.carries_settings(), "a tank with fluid");
+
+        assert!(!Transmitter::new().carries_settings());
+        assert!(
+            Transmitter {
+                energy: 1,
+                ..Transmitter::new()
+            }
+            .carries_settings()
+        );
+        assert!(
+            Transmitter {
+                sides: [SideMode::Off; 6],
+                ..Transmitter::new()
+            }
+            .carries_settings(),
+            "a face setting"
+        );
+        assert!(
+            Transmitter {
+                filter: FilterSettings {
+                    allowlist: true,
+                    ..FilterSettings::default()
+                },
+                ..Transmitter::new()
+            }
+            .carries_settings(),
+            "a filter setting"
+        );
+    }
+
+    // --- the menu's data slots (slice 14, gap 2) ---
+
+    #[test]
+    fn the_energy_is_split_into_two_16_bit_data_slots() {
+        // Upstream `poweredMachineData`: case 0 is `energy & 0xFFFF`, case 1
+        // `energy >> 16`, because a data slot crosses as a short.
+        assert_eq!(menu_data(0, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(menu_data(1, 0, 0), [1, 0, 0, 0]);
+        assert_eq!(menu_data(0xFFFF, 0, 0), [0xFFFF, 0, 0, 0]);
+        assert_eq!(menu_data(0x10000, 0, 0), [0, 1, 0, 0]);
+        // 1,000,000 = 0xF4240: the low short is 0x4240, the high 0xF.
+        assert_eq!(menu_data(1_000_000, 0, 0), [0x4240, 0xF, 0, 0]);
+    }
+
+    #[test]
+    fn the_burn_counters_are_data_slots_two_and_three() {
+        // The screen's `getBurnRemaining()` is data.get(2), `getMaxBurn()`
+        // data.get(3).
+        assert_eq!(menu_data(123, 456, 789), [123, 0, 456, 789]);
+    }
+
+    #[test]
+    fn the_two_energy_slots_read_back_as_the_energy() {
+        for energy in [0, 1, 0x1234, 0xFFFF, 0x10000, 999_999, 1_000_000] {
+            assert_eq!(menu_energy(&menu_data(energy, 50, 60)), energy);
+        }
+        // A menu that has sent nothing yet reads zero, never a panic.
+        assert_eq!(menu_energy(&[]), 0);
+        assert_eq!(menu_energy(&[7]), 7);
+    }
+
+    // --- the fuel generator's menu (slice 15, gap 2) ---
+
+    #[test]
+    fn the_fuel_menu_lays_out_energy_then_the_tank() {
+        // Upstream BaseMachineContainer adds `poweredMachineData` (2 slots)
+        // first, then `fluidContainerData` (3): energy low/high, fluid id,
+        // amount low/high. 1,000,000 = 0xF4240 and 1,000 = 0x3E8.
+        let tank = Tank {
+            fluid: Some("justdirethings:refined_t2_fluid".to_owned()),
+            amount: 1000,
+        };
+        let data = fuel_menu_data(1_000_000, &tank);
+        assert_eq!(data, [0x4240, 0xF, 8559, 1000, 0]);
+        assert_eq!(menu_energy(&data), 1_000_000);
+        assert_eq!(fuel_menu_amount(&data), 1000);
+    }
+
+    #[test]
+    fn the_tank_amount_reassembles_from_its_two_slots() {
+        for amount in [0, 1, 0xFFFF, 0x10000, 4000] {
+            let tank = Tank {
+                fluid: Some("justdirethings:refined_t2_fluid".to_owned()),
+                amount,
+            };
+            let data = fuel_menu_data(0, &tank);
+            assert_eq!(fuel_menu_amount(&data), amount, "amount {amount}");
+        }
+        // A menu that has sent nothing yet reads zero, never a panic.
+        assert_eq!(fuel_menu_amount(&[]), 0);
+    }
+
+    #[test]
+    fn the_tank_id_slot_is_stable_and_zero_when_empty() {
+        assert_eq!(fluid_data_id(None), 0, "an empty tank has no fluid id");
+        let t2 = fluid_data_id(Some("justdirethings:refined_t2_fluid"));
+        // The pin exposes no numeric registry id; the port's is a 15-bit
+        // FNV-1a of the fluid's name, pinned here so a change is visible.
+        assert_eq!(t2, 8559);
+        assert_eq!(
+            fluid_data_id(Some("justdirethings:refined_t2_fluid")),
+            t2,
+            "the same fluid has the same id"
+        );
+        assert_ne!(
+            t2,
+            fluid_data_id(Some("justdirethings:refined_t3_fluid")),
+            "two fluids do not share an id here"
+        );
+        assert_ne!(t2, 0);
+    }
+
+    // --- the transmitter's filter (slice 18, gap 4) ---
+
+    fn entry(item: &str, components: Option<&str>) -> FilterEntry {
+        FilterEntry {
+            item: item.to_owned(),
+            components: components.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn an_empty_filter_takes_everything_outside_allowlist_mode() {
+        // FilterData's defaults: allowlist false, so an empty list blocks nothing...
+        let blocklist = FilterSettings::default();
+        assert!(blocklist.accepts(&[], "justdirethings:energytransmitter", None));
+        // ... and in allowlist mode an empty list lets nothing through.
+        let allowlist = FilterSettings {
+            allowlist: true,
+            ..FilterSettings::default()
+        };
+        assert!(!allowlist.accepts(&[], "justdirethings:energytransmitter", None));
+    }
+
+    #[test]
+    fn a_listed_item_is_refused_outside_allowlist_mode_and_taken_inside_it() {
+        let entries = [entry("justdirethings:energytransmitter", None)];
+        let blocklist = FilterSettings::default();
+        assert!(
+            !blocklist.accepts(&entries, "justdirethings:energytransmitter", None),
+            "listed in a blocklist -> refused"
+        );
+        let allowlist = FilterSettings {
+            allowlist: true,
+            ..FilterSettings::default()
+        };
+        assert!(allowlist.accepts(&entries, "justdirethings:energytransmitter", None));
+    }
+
+    #[test]
+    fn an_unlisted_item_is_the_other_way_round() {
+        let entries = [entry("justdirethings:energytransmitter", None)];
+        let blocklist = FilterSettings::default();
+        assert!(blocklist.accepts(&entries, "justdirethings:coal_t1", None));
+        let allowlist = FilterSettings {
+            allowlist: true,
+            ..FilterSettings::default()
+        };
+        assert!(!allowlist.accepts(&entries, "justdirethings:coal_t1", None));
+    }
+
+    #[test]
+    fn comparing_components_makes_a_different_patch_unlisted() {
+        // ItemStackKey: the item, and the patch only when compareNBT is set.
+        let entries = [entry("minecraft:stone", Some("minecraft:custom_name=x"))];
+        let by_item = FilterSettings::default();
+        assert!(
+            !by_item.accepts(&entries, "minecraft:stone", Some("minecraft:custom_name=y")),
+            "components ignored -> the same item is listed"
+        );
+        let by_patch = FilterSettings {
+            compare_nbt: true,
+            ..FilterSettings::default()
+        };
+        assert!(
+            by_patch.accepts(&entries, "minecraft:stone", Some("minecraft:custom_name=y")),
+            "a different patch -> not listed"
+        );
+        assert!(
+            !by_patch.accepts(&entries, "minecraft:stone", Some("minecraft:custom_name=x")),
+            "the same patch -> listed"
         );
     }
 }
