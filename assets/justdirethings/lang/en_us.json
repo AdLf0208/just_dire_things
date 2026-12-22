@@ -21,5 +21,15 @@
   "item.justdirethings.ferricore_helmet": "Ferricore Helmet",
   "item.justdirethings.ferricore_chestplate": "Ferricore Chestplate",
   "item.justdirethings.ferricore_leggings": "Ferricore Leggings",
-  "item.justdirethings.ferricore_boots": "Ferricore Boots"
+  "item.justdirethings.ferricore_boots": "Ferricore Boots",
+  "block.justdirethings.ferricore_block": "Ferricore Block",
+  "block.justdirethings.generatorfluidt1": "Simple Fuel Generator",
+  "block.justdirethings.energytransmitter": "Energy Transmitter",
+  "block.justdirethings.refined_t2_fluid": "Blaze Ember Fuel",
+  "item.justdirethings.refined_t2_fluid_bucket": "Blaze Ember Fuel Bucket",
+  "item.justdirethings.pocket_generator": "Pocket Generator",
+  "block.justdirethings.itemcollector": "Item Collector",
+  "block.justdirethings.sensort1": "Simple Sensor",
+  "block.justdirethings.clickert1": "Simple Clicker",
+  "block.justdirethings.droppert1": "Simple Dropper"
 }

@@ -3,6 +3,7 @@
   "icon": "justdirethings:generatort1",
   "items": [
     "justdirethings:generatort1",
+    "justdirethings:generatorfluidt1",
     "justdirethings:coal_t1",
     "justdirethings:coal_t2",
     "justdirethings:coal_t3",
@@ -23,6 +24,14 @@
     "justdirethings:ferricore_helmet",
     "justdirethings:ferricore_chestplate",
     "justdirethings:ferricore_leggings",
-    "justdirethings:ferricore_boots"
+    "justdirethings:ferricore_boots",
+    "justdirethings:ferricore_block",
+    "justdirethings:refined_t2_fluid_bucket",
+    "justdirethings:energytransmitter",
+    "justdirethings:pocket_generator",
+    "justdirethings:itemcollector",
+    "justdirethings:sensort1",
+    "justdirethings:clickert1",
+    "justdirethings:droppert1"
   ]
 }
